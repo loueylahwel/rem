@@ -1,8 +1,9 @@
 """Rem Agent: the normal-user way to run the agent.
 
-Double-click the exe (or `python agent_gui.py`): a small window shows the
-pairing QR immediately. No terminal, no Python install needed when frozen
-with PyInstaller. Scan the QR with the Rem phone app and you're connected.
+Double-click the exe (or `python agent_gui.py`): a small window says how
+to pair: in the Rem phone app, Find my PC and tap this PC's name (or Enter
+IP manually with the address shown), then Allow here. No terminal, no
+Python install needed when frozen with PyInstaller.
 
 Build the exe:
     pyinstaller --noconsole --onefile --name Rem-Agent --icon sudo.ico agent_gui.py
@@ -22,15 +23,15 @@ if sys.stdout is None:
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import qrcode  # noqa: E402
-from PIL import ImageTk  # noqa: E402
+from urllib.parse import urlparse  # noqa: E402
 
-from agent import Agent, ensure_single_instance, load_config, pairing_payload  # noqa: E402
+from agent import Agent, ensure_single_instance, lan_ip, load_config  # noqa: E402
 
 BG = "#17141f"
 FG = "#f3f4f6"
 MUTED = "#9ca3af"
 ACCENT = "#4f5bd5"
+ACCENT_TEXT = "#5eead4"  # the PC name to look for
 
 STARTUP_DIR = (
     Path(os.environ.get("APPDATA", ""))
@@ -78,21 +79,34 @@ class AgentGui:
 
         tk.Label(root, text="Rem", bg=BG, fg=FG,
                  font=("Segoe UI", 20, "bold")).pack(pady=(18, 2))
-        tk.Label(root, text="Scan with the Rem phone app",
+        tk.Label(root, text="Pair your phone with this PC",
                  bg=BG, fg=MUTED, font=("Segoe UI", 10)).pack()
 
-        payload = pairing_payload(self.cfg)
-        qr_img = qrcode.make(payload).resize((260, 260))
-        self._qr_photo = ImageTk.PhotoImage(qr_img)
-        tk.Label(root, image=self._qr_photo, bg="white",
-                 padx=10, pady=10).pack(pady=14)
+        steps = tk.Frame(root, bg=BG, padx=24)
+        steps.pack(pady=(14, 0), fill="x")
 
-        code = tk.Entry(root, justify="center", font=("Consolas", 16),
-                        fg=FG, bg=BG, bd=0, readonlybackground=BG,
-                        insertbackground=FG)
-        code.insert(0, self.cfg["code"])
-        code.configure(state="readonly")
-        code.pack()
+        def step(text, **kw):
+            tk.Label(steps, text=text, bg=BG, fg=kw.get("fg", FG),
+                     font=kw.get("font", ("Segoe UI", 10)), justify="left",
+                     anchor="w", wraplength=280).pack(fill="x", pady=(0, 4))
+
+        step("1. Put the phone on the same Wi-Fi as this PC.")
+        step("2. Open the Rem app and tap Find my PC, then tap:")
+        step(self.cfg["name"], fg=ACCENT_TEXT,
+             font=("Segoe UI", 15, "bold"))
+        step("3. Click Allow when this PC asks.")
+        step("Not in the list? Tap Enter IP manually and type:",
+             fg=MUTED)
+
+        self.address = tk.Entry(steps, justify="center",
+                                font=("Consolas", 14), fg=FG, bg=BG, bd=0,
+                                readonlybackground=BG, insertbackground=FG,
+                                highlightthickness=1,
+                                highlightbackground="#3f3f46",
+                                highlightcolor="#3f3f46")
+        self.address.pack(fill="x", pady=(2, 0), ipady=3)
+        self._port = urlparse(self.cfg["relay"]).port or 8080
+        self._refresh_address()
 
         self.status = tk.Label(root, text="Connecting…", bg=BG, fg=MUTED,
                                font=("Segoe UI", 10))
@@ -111,6 +125,17 @@ class AgentGui:
         self.agent = Agent(self.cfg)
         self.agent.on_status = self._set_status
         threading.Thread(target=self._run_agent, daemon=True).start()
+
+    def _refresh_address(self):
+        """The LAN address for Enter IP manually; it can change (DHCP,
+        another Wi-Fi), so it is re-read every 10 s."""
+        text = f"{lan_ip()}:{self._port}"
+        if self.address.get() != text:
+            self.address.configure(state="normal")
+            self.address.delete(0, "end")
+            self.address.insert(0, text)
+            self.address.configure(state="readonly")
+        self.root.after(10_000, self._refresh_address)
 
     def _set_status(self, text):
         # Called from the agent thread — hop to the UI thread.
