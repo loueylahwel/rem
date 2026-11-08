@@ -2,6 +2,12 @@
 
 Downloads for every version: [releases](https://github.com/loueylahwel/rem/releases).
 
+## v2.4.2 (2026-11-08)
+
+- Windows, `Rem-Agent.exe`: the window no longer shows a QR code to scan
+  (the app has no scanner). It shows the real steps instead: Find my PC
+  and tap this PC's name, or Enter IP manually with the address it shows.
+
 ## v2.4.1 (2026-11-07)
 
 Security fixes, reported privately by
