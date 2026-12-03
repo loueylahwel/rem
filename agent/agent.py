@@ -4926,8 +4926,20 @@ class Agent:
             return
         port = urlparse(self.cfg["relay"]).port or 8080
         msg = f"SUDO|{self.cfg['name']}|{port}".encode()
+        targets, refreshed = [], 0.0
         while True:
-            transport.sendto(msg, ("255.255.255.255", DISCOVERY_PORT))
+            # 255.255.255.255 leaves Windows through ONE adapter only, often
+            # a virtual one (WSL, Hyper-V, VirtualBox, a VPN), so the Wi-Fi
+            # never carried it. Each adapter's own broadcast address does
+            # go out on that adapter.
+            if time.monotonic() - refreshed > 10:
+                targets = ["255.255.255.255", *subnet_broadcasts()]
+                refreshed = time.monotonic()
+            for addr in targets:
+                try:
+                    transport.sendto(msg, (addr, DISCOVERY_PORT))
+                except OSError:
+                    pass  # an adapter went away: the next refresh drops it
             await asyncio.sleep(1)  # fast rediscovery after network switches
 
     async def media_watcher(self):
@@ -5243,6 +5255,33 @@ class Agent:
             # A failed reply must not kill a lane worker (its phone's
             # requests would never be answered again).
             print(f"[agent] error answering {msg.get('cmd')}: {e}")
+
+
+def subnet_broadcasts():
+    """The directed broadcast address (like 192.168.1.255) of every IPv4
+    network this PC is on, loopback and link-local left out."""
+    import ipaddress
+    out = []
+    try:
+        import psutil
+        for addrs in psutil.net_if_addrs().values():
+            for a in addrs:
+                if a.family != socket.AF_INET or not a.netmask:
+                    continue
+                try:
+                    net = ipaddress.IPv4Network(
+                        f"{a.address}/{a.netmask}", strict=False)
+                except ValueError:
+                    continue
+                if net.prefixlen >= 31 or net.is_loopback \
+                        or net.is_link_local:
+                    continue
+                b = str(net.broadcast_address)
+                if b not in out:
+                    out.append(b)
+    except Exception:
+        pass
+    return out
 
 
 def lan_ip():

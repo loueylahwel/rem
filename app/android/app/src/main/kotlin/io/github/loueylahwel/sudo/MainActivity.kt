@@ -53,6 +53,27 @@ class MainActivity : FlutterActivity() {
         private const val REQUEST_NOTIFICATIONS = 4107
     }
 
+    private var multicastLock: android.net.wifi.WifiManager.MulticastLock? = null
+
+    private fun setMulticastLock(on: Boolean) {
+        try {
+            if (on) {
+                if (multicastLock?.isHeld == true) return
+                val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE)
+                    as android.net.wifi.WifiManager
+                multicastLock = wifi.createMulticastLock("rem:discovery").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            } else {
+                multicastLock?.let { if (it.isHeld) it.release() }
+                multicastLock = null
+            }
+        } catch (e: Exception) {
+            // No Wi-Fi service or permission: discovery still tries.
+        }
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         volumeKeysChannel =
@@ -196,6 +217,12 @@ class MainActivity : FlutterActivity() {
                 if (call.method == "hold") {
                     val tag = call.argument<String>("tag") ?: "dart"
                     WifiBoost.hold(this, tag, call.argument<Boolean>("on") == true)
+                    result.success(null)
+                } else if (call.method == "multicast") {
+                    // Find my PC: some phones (Xiaomi/HyperOS among them)
+                    // drop the PC's UDP broadcast beacon unless an app
+                    // holds a MulticastLock while it listens.
+                    setMulticastLock(call.argument<Boolean>("on") == true)
                     result.success(null)
                 } else {
                     result.notImplemented()

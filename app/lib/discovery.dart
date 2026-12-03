@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
+
 /// A PC found on the local network via the Sudo agent's UDP broadcast.
 class DiscoveredPc {
   DiscoveredPc({required this.name, required this.ip, required this.port});
@@ -31,6 +33,21 @@ Future<List<DiscoveredPc>> discoverPcs({
   int port = 47809,
   Duration duration = const Duration(milliseconds: 2500),
 }) async {
+  // Some phones drop broadcast packets unless a MulticastLock is held.
+  const wifi = MethodChannel('sudo/wifi');
+  try {
+    await wifi.invokeMethod('multicast', {'on': true});
+  } catch (_) {}
+  try {
+    return await _listen(port, duration);
+  } finally {
+    try {
+      await wifi.invokeMethod('multicast', {'on': false});
+    } catch (_) {}
+  }
+}
+
+Future<List<DiscoveredPc>> _listen(int port, Duration duration) async {
   RawDatagramSocket socket;
   try {
     socket = await RawDatagramSocket.bind(
