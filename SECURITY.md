@@ -21,10 +21,12 @@ report is credited unless you'd rather not.
   agent's `config.json`). The prompt shows the address the request came
   from; one device can have only one request waiting, and none for a
   minute after a Deny.
-- **Paired phones** (in the Rem-Agent window, or `Rem-Service.exe --phones`
-  and `--forget ID` / `python agent.py --phones` on Linux) lists every
-  phone that can control the PC and removes one at once. A phone unseen
-  for 90 days has to pair again.
+- **Paired phones** lists every phone that can control the PC and removes
+  one at once: on Windows, the button in the `Rem-Agent.exe` window (end
+  `Rem-Service.exe` in Task Manager first); on Linux,
+  `~/.local/share/sudo-agent/venv/bin/python ~/.local/share/sudo-agent/agent.py --phones`
+  and `--forget ID` (stop the service first). A phone unseen for 90 days
+  has to pair again.
 - `config.json`, which holds the phones' tokens, is readable only by its
   user.
 - After pairing, the phone connects over TLS and pins the PC's own
