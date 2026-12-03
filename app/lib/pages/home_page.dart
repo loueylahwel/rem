@@ -10,6 +10,7 @@ import '../discovery.dart';
 import '../pc_audio.dart';
 import '../pc_widget.dart';
 import '../relay_client.dart';
+import '../quick_commands.dart';
 import '../tunnel.dart';
 import '../util.dart';
 import 'camera_page.dart';
@@ -1713,6 +1714,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 _buildDisplayCard(theme),
                 const SizedBox(height: 8),
                 _buildClipboardCard(theme),
+                const SizedBox(height: 8),
+                QuickCommandsCard(
+                  client: _client,
+                  pcKey: '${_selected?.code}|${_selected?.name}',
+                ),
                 const SizedBox(height: 8),
                 _buildPowerCard(theme),
               ],
