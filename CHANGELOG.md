@@ -2,6 +2,23 @@
 
 Downloads for every version: [releases](https://github.com/loueylahwel/rem/releases).
 
+## v2.5.0 (2026-12-03)
+
+- **Quick commands**: save your own terminal commands as buttons on the
+  dashboard and run them on the PC with one tap (long-press to edit).
+- **Find my PC** finds PCs that have virtual network adapters (WSL,
+  Hyper-V, VirtualBox, VPNs), and works on phones that drop broadcast
+  packets (some Xiaomi phones).
+- **Paired phones**: see every phone that can control the PC and remove
+  one at once (Rem-Agent window, or `agent.py --phones` / `--forget` on
+  Linux). A phone unseen for 90 days has to pair again.
+- Security hardening, reported privately by
+  [Corey Klass](https://coreyklass.com): the Allow prompt shows where the
+  request comes from, one waiting request per device and none for a
+  minute after a Deny; `config.json` is private to its user;
+  `"remote_access": false` also closes the secure port to the internet;
+  safer router (UPnP) discovery; tighter limits before a phone pairs.
+
 ## v2.4.2 (2026-11-08)
 
 - Windows, `Rem-Agent.exe`: the window no longer shows a QR code to scan
