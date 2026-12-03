@@ -40,10 +40,12 @@ class ApprovalManager:
             self._thread = threading.Thread(target=self._run, daemon=True)
             self._thread.start()
 
-    def ask(self, client_desc):
-        """asyncio-side: returns a Future -> True (allow) / False (deny)."""
+    def ask(self, name, ip=""):
+        """asyncio-side: returns a Future -> True (allow) / False (deny).
+        `name` is what the phone calls itself (anyone can send any name),
+        `ip` the address the request came from."""
         fut = self._loop.create_future()
-        self._requests.put((client_desc, fut))
+        self._requests.put(((name, ip), fut))
         return fut
 
     def warn(self, verb, at, auto_close_s=None):
@@ -120,10 +122,15 @@ class ApprovalManager:
         except Exception:
             pass
 
-        tk.Label(dlg, text=f"'{desc}' wants to connect", bg="#0f0f0f",
+        name, ip = desc if isinstance(desc, tuple) else (desc, "")
+        tk.Label(dlg, text=f"'{name}' wants to connect", bg="#0f0f0f",
                  fg="#f3f4f6", font=("Segoe UI", 14, "bold"),
                  wraplength=320, justify="left").pack()
-        tk.Label(dlg, text="Allow it to control this PC?",
+        tk.Label(dlg, text=(f"From {ip} on this network. The name is what "
+                            "the device calls itself: only allow it if "
+                            "you're pairing your phone right now.\n\n"
+                            if ip else "") + "Allow it to control this PC?",
+                 wraplength=320,
                  bg="#0f0f0f", fg="#9ca3af", font=("Segoe UI", 10),
                  justify="left").pack(pady=(6, 14))
 

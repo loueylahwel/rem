@@ -177,6 +177,8 @@ def load_config():
         cfg["name"] = platform.node() or "My PC"
         changed = True
     cfg["relay"] = cfg.get("relay") or DEFAULT_RELAY
+    if tokens_tidy(cfg):
+        changed = True
     if not relay_is_local(cfg["relay"]):
         # Outside relays (the old relay/ server, RELAY_URL) are gone: on
         # that path phones reached the PC with no Allow prompt and no
@@ -190,15 +192,83 @@ def load_config():
     if os.environ.get("RELAY_URL"):
         print("[agent] SECURITY: ignoring RELAY_URL: outside relays are no "
               "longer supported.")
+    if os.name == "posix" and CONFIG_PATH.exists():
+        try:
+            os.chmod(CONFIG_PATH, 0o600)  # written 0644 before v2.5
+        except OSError:
+            pass
     if changed or not CONFIG_PATH.exists():
         CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        CONFIG_PATH.write_text(json.dumps(cfg, indent=2))
+        _write_private(CONFIG_PATH, json.dumps(cfg, indent=2))
     return cfg
 
 
+def _write_private(path, text):
+    """config.json holds the pairing code and every phone's token: only
+    this user may read it (0600, its folder 0700). Windows' per-user
+    AppData is private already."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        try:
+            if path.parent == _default_config_path().parent:
+                os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    if os.name == "posix":
+        os.chmod(path, 0o600)  # also a file created 0644 by older versions
+
+
 def save_config(cfg):
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG_PATH.write_text(json.dumps(cfg, indent=2))
+    _write_private(CONFIG_PATH, json.dumps(cfg, indent=2))
+
+
+# ---- phone tokens (pairing trust) ----
+
+TOKEN_MAX_IDLE_DAYS = 90   # a phone unseen this long must pair again
+
+
+def _token_id(token):
+    """Short, non-secret id of a token for lists and revoke requests."""
+    import hashlib
+    return hashlib.sha256(token.encode()).hexdigest()[:12]
+
+
+def tokens_tidy(cfg, now=None):
+    """Gives every token its info entry (older configs had bare tokens)
+    and drops tokens unseen for TOKEN_MAX_IDLE_DAYS. True if changed."""
+    now = now or time.time()
+    tokens = cfg.setdefault("approved_tokens", [])
+    info = cfg.setdefault("token_info", {})
+    changed = False
+    for t in list(tokens):
+        if t not in info:
+            info[t] = {"name": "", "ip": "", "created": now, "last_seen": now}
+            changed = True
+        elif now - info[t].get("last_seen", now) > TOKEN_MAX_IDLE_DAYS * 86400:
+            tokens.remove(t)
+            info.pop(t, None)
+            print("[agent] a phone unseen for "
+                  f"{TOKEN_MAX_IDLE_DAYS} days must pair again")
+            changed = True
+    for t in list(info):
+        if t not in tokens:
+            info.pop(t)
+            changed = True
+    return changed
+
+
+def token_valid(cfg, token):
+    """Constant-time check of a phone's token against the approved ones."""
+    import hmac
+    if not token:
+        return False
+    ok = False
+    for t in cfg.get("approved_tokens", []):
+        ok |= hmac.compare_digest(t.encode(), token.encode())
+    return ok
 
 
 # ---------------------------------------------------------------- screen
@@ -2839,6 +2909,11 @@ class EmbeddedRelay:
         # Phones connected from outside the LAN (the router forward or the
         # tunnel): likely mobile data, so their screen stream starts lower.
         self.internet_clients = set()
+        # The token each paired client used (revoking it closes them), and
+        # the Allow/Deny prompt limits (see _prompt_refusal).
+        self.client_tokens = {}
+        self._prompting = set()
+        self._denied_until = {}
 
     def _serve(self, handler, port, max_size=8 * 1024 * 1024, **extra):
         return websockets.serve(
@@ -2881,6 +2956,43 @@ class EmbeddedRelay:
     UNAUTH_PER_IP = 3
     UNAUTH_TOTAL = 32
     AUTH_TIMEOUT = 10.0
+    # Allow/Deny prompts: at most this many waiting, one per device, and
+    # none from a device for DENY_COOLDOWN seconds after a Deny.
+    MAX_PROMPTS = 3
+    DENY_COOLDOWN = 60.0
+
+    def _prompt_refusal(self, peer):
+        """Why a pairing request from `peer` gets no prompt, or None."""
+        until = self._denied_until.get(peer, 0)
+        if until > time.monotonic():
+            return "denied on this PC: wait a minute before asking again"
+        self._denied_until.pop(peer, None)
+        if peer in self._prompting:
+            return "a request from this device is already waiting on the PC"
+        if len(self._prompting) >= self.MAX_PROMPTS:
+            return "the PC is busy with other requests: try again soon"
+        return None
+
+    @staticmethod
+    def _set_max_size(ws, size):
+        try:
+            ws.protocol.max_size = size
+        except AttributeError:
+            pass  # older websockets: the server-wide limit stays
+
+    def _raise_max_size(self, ws):
+        self._set_max_size(ws, 8 * 1024 * 1024)
+
+    async def revoke(self, token):
+        """Closes every live session that uses `token`."""
+        for cid, t in list(self.client_tokens.items()):
+            if t == token:
+                ws = self.clients.get(cid)
+                if ws is not None:
+                    try:
+                        await ws.close(1008, "this phone was removed")
+                    except Exception:
+                        pass
 
     async def _remote_auth(self, ws, peer):
         """The first message on the TLS port must be a pair carrying a
@@ -2901,9 +3013,16 @@ class EmbeddedRelay:
                 msg = {}
             token = str(msg.get("token") or "") \
                 if isinstance(msg, dict) and msg.get("type") == "pair" else ""
-            if token and not self.limiter.banned(peer) \
-                    and token in self.agent.cfg.get("approved_tokens", []):
+            if not self.agent.cfg.get("remote_access", True) \
+                    and not is_lan_address(peer):
+                # "remote_access": false means home only, also on a PC
+                # that is reachable directly (public IP, manual forward).
+                await ws.close(1008, "remote access is off on this PC")
+                return None
+            if not self.limiter.banned(peer) \
+                    and token_valid(self.agent.cfg, token):
                 self.limiter.succeeded(peer)
+                self.agent.token_seen(token)
                 return token
             self.limiter.failed(peer)
             try:
@@ -2937,6 +3056,7 @@ class EmbeddedRelay:
                 return
             paired = True
             self.clients[client_id] = ws
+            self.client_tokens[client_id] = token
             # TLS (LAN with the pin, router forward, tunnel): the only
             # connections a password may cross (session.unlock).
             self.tls_clients.add(client_id)
@@ -2966,8 +3086,18 @@ class EmbeddedRelay:
                   "outside the LAN only the TLS port is allowed")
             await ws.close(1008, "use the secure remote port")
             return
+        if not paired:
+            self._set_max_size(ws, 1024 * 1024)  # until it has paired
         try:
-            async for raw in ws:
+            while True:
+                try:
+                    raw = await (ws.recv() if paired else asyncio.wait_for(
+                        ws.recv(), self.AUTH_TIMEOUT))
+                except asyncio.TimeoutError:
+                    await ws.close(1008, "pair first")
+                    return
+                except websockets.ConnectionClosed:
+                    break
                 if isinstance(raw, bytes):
                     continue
                 try:
@@ -2988,33 +3118,50 @@ class EmbeddedRelay:
                     # Trust flow: an approved token pairs instantly; unknown
                     # phones get a one-time Allow/Deny prompt ON THE PC.
                     token = str(msg.get("token") or "")
-                    trusted = bool(token) and token in self.agent.cfg.get(
-                        "approved_tokens", [])
+                    trusted = token_valid(self.agent.cfg, token)
+                    name = str(msg.get("name") or "").strip()[:60]
                     if not trusted:
                         if self.agent.cfg.get("require_approval", True) \
                                 and self.agent.approval is not None:
+                            refusal = self._prompt_refusal(peer)
+                            if refusal:
+                                await ws.send(json.dumps(
+                                    {"type": "error", "error": refusal}))
+                                await ws.close()
+                                return
                             await ws.send(
                                 json.dumps({"type": "approval.pending"}))
-                            peer = str(msg.get("name") or "").strip()
-                            if not peer:
-                                peer = (ws.remote_address[0]
-                                        if ws.remote_address else "unknown")
-                            allowed = await self.agent.approval.ask(peer)
+                            self._prompting.add(peer)
+                            try:
+                                allowed = await self.agent.approval.ask(
+                                    name or "a phone", peer or "unknown")
+                            finally:
+                                self._prompting.discard(peer)
                             if not allowed:
+                                # No new prompt from it for a while: a
+                                # device can't repeat them until someone
+                                # clicks Allow by mistake.
+                                self._denied_until[peer] = \
+                                    time.monotonic() + self.DENY_COOLDOWN
                                 await ws.send(json.dumps(
                                     {"type": "error",
                                      "error": "denied on this PC"}))
                                 await ws.close()
                                 return
+                        else:
+                            print(f"[agent] WARNING: require_approval is "
+                                  f"off: gave full control to '{name}' at "
+                                  f"{peer} without asking")
                         # A token even without the prompt: the phone needs
                         # one for the TLS port (and from outside), which it
                         # moves to right after pairing.
-                        token = uuid.uuid4().hex
-                        self.agent.cfg.setdefault(
-                            "approved_tokens", []).append(token)
-                        save_config(self.agent.cfg)
+                        token = self.agent.token_issue(name, peer)
+                    else:
+                        self.agent.token_seen(token)
                     paired = True
                     self.clients[client_id] = ws
+                    self.client_tokens[client_id] = token
+                    self._raise_max_size(ws)
                     self._limit_send_buffer(ws)
                     await ws.send(json.dumps({
                         "type": "paired",
@@ -3032,6 +3179,7 @@ class EmbeddedRelay:
         finally:
             if paired:
                 self.clients.pop(client_id, None)
+                self.client_tokens.pop(client_id, None)
                 self.tls_clients.discard(client_id)
                 self.internet_clients.discard(client_id)
                 await self.agent.drop_client(client_id)
@@ -3735,6 +3883,67 @@ class Agent:
                 # can't arrive before the phone knows to draw it; `cursor`
                 # events follow every change.
                 "pointer": self._cursor_data(client)}
+
+    # ---- paired phones (tokens) ----
+
+    def token_issue(self, name, ip):
+        token = uuid.uuid4().hex
+        now = time.time()
+        self.cfg.setdefault("approved_tokens", []).append(token)
+        self.cfg.setdefault("token_info", {})[token] = {
+            "name": name, "ip": ip, "created": now, "last_seen": now}
+        save_config(self.cfg)
+        return token
+
+    def token_seen(self, token):
+        """Last-seen time of a phone (tokens unseen for long expire); saved
+        at most once an hour per phone."""
+        info = self.cfg.setdefault("token_info", {}).get(token)
+        if info is None:
+            return
+        now = time.time()
+        if now - info.get("last_seen", 0) > 3600:
+            info["last_seen"] = now
+            save_config(self.cfg)
+
+    def tokens_list(self, current=None):
+        info = self.cfg.get("token_info", {})
+        return [{
+            "id": _token_id(t),
+            "name": info.get(t, {}).get("name") or "a phone",
+            "ip": info.get(t, {}).get("ip", ""),
+            "created": info.get(t, {}).get("created"),
+            "last_seen": info.get(t, {}).get("last_seen"),
+            "current": t == current,
+        } for t in self.cfg.get("approved_tokens", [])]
+
+    async def token_revoke(self, token_id):
+        """Forgets a phone: its token stops working at once, and its live
+        sessions are closed. True if it was found."""
+        for t in list(self.cfg.get("approved_tokens", [])):
+            if _token_id(t) == token_id:
+                self.cfg["approved_tokens"].remove(t)
+                self.cfg.get("token_info", {}).pop(t, None)
+                save_config(self.cfg)
+                print(f"[agent] removed paired phone {token_id}")
+                if self.embedded is not None:
+                    await self.embedded.revoke(t)
+                return True
+        return False
+
+    async def h_tokens_list(self, msg):
+        """tokens.list: the phones paired with this PC (no secrets)."""
+        current = None
+        if self.embedded is not None:
+            current = self.embedded.client_tokens.get(msg.get("from"))
+        return {"phones": self.tokens_list(current)}
+
+    async def h_tokens_revoke(self, msg):
+        """tokens.revoke {id}: forget a paired phone (this one included)."""
+        ok = await self.token_revoke(str(msg.get("id") or ""))
+        if not ok:
+            raise ValueError("no such phone")
+        return {"ok": True}
 
     async def h_remote_info(self, msg):
         """How a paired phone reaches this PC from outside the home network:
@@ -4655,6 +4864,8 @@ class Agent:
         "screen.ack": h_screen_ack,
         "screen.view": h_screen_view,
         "remote.info": h_remote_info,
+        "tokens.list": h_tokens_list,
+        "tokens.revoke": h_tokens_revoke,
         "camera.start": h_camera_start,
         "camera.stop": h_camera_stop,
         "wm.list": h_wm_list,

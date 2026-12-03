@@ -24,7 +24,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 DEFAULT_PORT = 8443
 CERT_NAME = "remote_cert.pem"
@@ -133,10 +133,9 @@ def is_lan_address(ip):
         return False
     if a.version == 6 and a.ipv4_mapped:
         a = a.ipv4_mapped
-    # 100.64/10 is carrier-grade NAT space, also used by overlay VPNs
-    # (Tailscale): not reachable from the open internet.
-    return (a.is_private or a.is_loopback or a.is_link_local
-            or (a.version == 4 and a in ipaddress.ip_network("100.64.0.0/10")))
+    # Not 100.64/10 (carrier-grade NAT, overlay VPNs such as Tailscale):
+    # peers there aren't on this home network and may not ask to pair.
+    return a.is_private or a.is_loopback or a.is_link_local
 
 
 # ---------------------------------------------------------------- UPnP IGD
@@ -163,13 +162,16 @@ def _soap(control_url, service, action, args, timeout=4.0):
         "SOAPAction": f'"{service}#{action}"'})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read().decode(errors="replace")
+            return resp.read(MAX_DESCRIPTION).decode(errors="replace")
     except urllib.error.HTTPError as e:
-        text = e.read().decode(errors="replace")
+        text = e.read(MAX_DESCRIPTION).decode(errors="replace")
         code = re.search(r"<errorCode>(\d+)</errorCode>", text)
         desc = re.search(r"<errorDescription>(.*?)</errorDescription>", text)
         raise UpnpError(f"{action}: UPnP error {code.group(1) if code else e.code}"
                         f" {desc.group(1) if desc else ''}".strip()) from None
+
+
+MAX_DESCRIPTION = 64 * 1024   # a router's description XML is a few KB
 
 
 def discover_igd(local_ip, timeout=3.0):
@@ -190,18 +192,27 @@ def discover_igd(local_ip, timeout=3.0):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
-                data, _ = s.recvfrom(4096)
+                data, sender = s.recvfrom(4096)
             except socket.timeout:
                 break
             m = re.search(rb"(?im)^location:\s*(\S+)", data)
-            if m and m.group(1).decode() not in locations:
-                locations.append(m.group(1).decode())
+            if not m:
+                continue
+            loc = m.group(1).decode(errors="replace")
+            # Only the answering device's own description, over plain
+            # http: any LAN device can answer, and must not make this PC
+            # fetch (or later POST to) some other host.
+            u = urlparse(loc)
+            if u.scheme != "http" or u.hostname != sender[0]:
+                continue
+            if loc not in locations:
+                locations.append(loc)
     finally:
         s.close()
     for loc in locations:
         try:
             with urllib.request.urlopen(loc, timeout=timeout) as resp:
-                xml = resp.read().decode(errors="replace")
+                xml = resp.read(MAX_DESCRIPTION).decode(errors="replace")
         except OSError:
             continue
         for service in _SERVICES:
@@ -209,7 +220,11 @@ def discover_igd(local_ip, timeout=3.0):
                           + r"</serviceType>.*?<controlURL>(.*?)</controlURL>",
                           xml, re.S)
             if m:
-                return urljoin(loc, m.group(1).strip()), service
+                control = urljoin(loc, m.group(1).strip())
+                c = urlparse(control)
+                if c.scheme != "http" or c.hostname != urlparse(loc).hostname:
+                    continue  # the SOAP calls go to the router itself only
+                return control, service
     raise UpnpError("no UPnP router answered (is UPnP on in the router?)")
 
 
