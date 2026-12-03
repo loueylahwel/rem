@@ -5573,7 +5573,40 @@ def stop_on_sigterm():
                       lambda *_: signal.raise_signal(signal.SIGINT))
 
 
+def phones_cli(args):
+    """`agent.py --phones` lists the paired phones; `--forget ID` removes
+    one (restart the agent to close its open sessions too)."""
+    if args[0] == "--forget" and not ensure_single_instance():
+        # The running agent keeps its own copy of the config and would
+        # write the token back.
+        print("Rem is running: stop it first (or use Paired phones in the "
+              "Rem-Agent window), then run this again")
+        return
+    cfg = load_config()
+    if args[0] == "--forget" and len(args) > 1:
+        before = len(cfg.get("approved_tokens", []))
+        cfg["approved_tokens"] = [t for t in cfg.get("approved_tokens", [])
+                                  if _token_id(t) != args[1]]
+        if len(cfg["approved_tokens"]) == before:
+            print("no paired phone with that id")
+            return
+        tokens_tidy(cfg)
+        save_config(cfg)
+        print("removed")
+        return
+    info = cfg.get("token_info", {})
+    for t in cfg.get("approved_tokens", []):
+        i = info.get(t, {})
+        seen = time.strftime("%Y-%m-%d", time.localtime(i["last_seen"])) \
+            if i.get("last_seen") else "?"
+        print(f"{_token_id(t)}  {i.get('name') or 'a phone'}  "
+              f"{i.get('ip') or '?'}  last seen {seen}")
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ("--phones", "--forget"):
+        phones_cli(sys.argv[1:])
+        return
     if not ensure_single_instance():
         print("[agent] another instance is already running — exiting")
         return

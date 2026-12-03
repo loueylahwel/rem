@@ -124,6 +124,8 @@ Events are pushed without an `id`:
 | `apps.launch` | `app` (an `apps.list` id) | `{ launched: true, id, name }` – starts the app (`shell:AppsFolder\<id>`) and brings its first new window to the front; ids not in the list are rejected |
 | `input` | see below | `{}` |
 | `notify.subscribe` | – | currently returns `ok:false` (not implemented yet) |
+| `tokens.list` | – | `{ phones: [{ id, name, ip, created, last_seen, current }] }` – the phones paired with this PC (no secrets; `name` is what the phone called itself) |
+| `tokens.revoke` | `{ id }` | `{ ok }` – forget that phone: its token stops working and its open sessions close. A token unseen for 90 days expires by itself |
 | `remote.info` | – | `{ available, host, port, fingerprint, error, tunnel, tunnelError, rendezvous }` – how to reach the PC from other networks, see [Remote access](#remote-access); changes are pushed as `remote.changed` events with the same data |
 | `audio.start` | `mute_pc?` (dflt `true`), `bitrate?` (bits/s, 32000-256000, dflt 128000) | `{ enabled: true, codec: "opus", rate: 48000, channels: 2, frame_ms: 20, mute_pc, bitrate }` – the PC's sound streams to this phone as OPS1 packets, see [PC sound on the phone](#pc-sound-on-the-phone-audio) |
 | `audio.stop` | – | `{ enabled: false }` – the PC's sound back on the PC |
@@ -334,8 +336,11 @@ certificate the phone pins (`fingerprint`, SHA-256 of the DER), and only a
   to this secret ntfy topic on every change and every 6 h; read the latest
   with `GET <rendezvous>/json?poll=1&since=all` (last `message` event).
 
-Config (`config.json`): `remote_access: false` turns off every route;
-`tunnel: false` only the tunnel; `ntfy_server` replaces `https://ntfy.sh`.
+Config (`config.json`): `remote_access: false` keeps the PC home-only:
+no router forward, no tunnel, and the TLS port refuses every peer outside
+the LAN (it stays open on the LAN, where paired phones use it);
+`tunnel: false` turns off only the tunnel; `ntfy_server` replaces
+`https://ntfy.sh`.
 
 ### PC sound on the phone (`audio.*`)
 

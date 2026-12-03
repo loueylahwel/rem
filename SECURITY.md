@@ -18,12 +18,21 @@ report is credited unless you'd rather not.
 
 - A phone the PC hasn't seen before can connect only after someone clicks
   **Allow** on the PC (unless `"require_approval": false` is set in the
-  agent's `config.json`).
+  agent's `config.json`). The prompt shows the address the request came
+  from; one device can have only one request waiting, and none for a
+  minute after a Deny.
+- **Paired phones** (in the Rem-Agent window, or `Rem-Service.exe --phones`
+  and `--forget ID` / `python agent.py --phones` on Linux) lists every
+  phone that can control the PC and removes one at once. A phone unseen
+  for 90 days has to pair again.
+- `config.json`, which holds the phones' tokens, is readable only by its
+  user.
 - After pairing, the phone connects over TLS and pins the PC's own
   certificate.
 - Away from home, traffic goes through the router or a Cloudflare tunnel,
   still encrypted with the PC's certificate. `"remote_access": false`
-  turns access from outside off.
+  keeps the PC home-only: no router forward, no tunnel, and the secure
+  port refuses every address outside the home network.
 
 ## Supported versions
 

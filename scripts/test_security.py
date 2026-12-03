@@ -135,8 +135,130 @@ def test_overlapping_approvals():
     loop.close()
 
 
+def test_tokens_and_config():
+    import agent
+    import time as _t
+    print("tokens, expiry, config.json permissions")
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "config.json"
+        old_path = agent.CONFIG_PATH
+        agent.CONFIG_PATH = path
+        try:
+            old = _t.time() - (agent.TOKEN_MAX_IDLE_DAYS + 1) * 86400
+            path.write_text(json.dumps({
+                "code": "ABC123", "device_id": "x", "name": "pc",
+                "approved_tokens": ["legacy", "stale", "fresh"],
+                "token_info": {
+                    "stale": {"name": "old", "last_seen": old},
+                    "fresh": {"name": "new", "last_seen": _t.time()}}}))
+            with contextlib.redirect_stdout(io.StringIO()):
+                cfg = agent.load_config()
+            check("legacy token kept, given info",
+                  "legacy" in cfg["approved_tokens"]
+                  and "legacy" in cfg["token_info"])
+            check("token unseen 90+ days expired",
+                  "stale" not in cfg["approved_tokens"])
+            check("valid token accepted", agent.token_valid(cfg, "fresh"))
+            check("unknown token refused", not agent.token_valid(cfg, "nope"))
+            check("empty token refused", not agent.token_valid(cfg, ""))
+            if os.name == "posix":
+                mode = path.stat().st_mode & 0o777
+                check("config.json is 0600", mode == 0o600, oct(mode))
+            a = agent.Agent.__new__(agent.Agent)
+            a.cfg, a.embedded = cfg, None
+            with contextlib.redirect_stdout(io.StringIO()):
+                t = a.token_issue("Pixel", "192.168.1.9")
+            ids = {ph["id"]: ph for ph in a.tokens_list()}
+            tid = agent._token_id(t)
+            check("issued token listed with name and ip",
+                  ids.get(tid, {}).get("name") == "Pixel"
+                  and ids[tid]["ip"] == "192.168.1.9")
+            check("list shows no secrets",
+                  t not in json.dumps(a.tokens_list()))
+            with contextlib.redirect_stdout(io.StringIO()):
+                ok = asyncio.run(a.token_revoke(tid))
+            check("revoke removes the token",
+                  ok and not agent.token_valid(a.cfg, t))
+            saved = json.loads(path.read_text())
+            check("revoke is saved", t not in saved["approved_tokens"])
+        finally:
+            agent.CONFIG_PATH = old_path
+
+
+def test_prompt_limits():
+    import agent
+    print("pairing prompt limits")
+    r = agent.EmbeddedRelay.__new__(agent.EmbeddedRelay)
+    r._prompting, r._denied_until = set(), {}
+    check("first request gets a prompt", r._prompt_refusal("10.0.0.5") is None)
+    r._prompting.add("10.0.0.5")
+    check("second request from the same device refused",
+          r._prompt_refusal("10.0.0.5") is not None)
+    r._prompting.update({"10.0.0.6", "10.0.0.7"})
+    check("a 4th device waits", r._prompt_refusal("10.0.0.8") is not None)
+    r._prompting.clear()
+    import time as _t
+    r._denied_until["10.0.0.9"] = _t.monotonic() + 60
+    check("no new prompt right after a Deny",
+          r._prompt_refusal("10.0.0.9") is not None)
+    from remote_access import is_lan_address
+    check("100.64/10 (overlay VPN) isn't the home network",
+          not is_lan_address("100.100.1.2"))
+    check("192.168.x is the home network", is_lan_address("192.168.1.2"))
+
+
+def test_upnp_filter():
+    import socket
+    import threading as th
+    import remote_access
+    print("UPnP: only the answering device's own description")
+    srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    fetched = []
+    orig = remote_access.urllib.request.urlopen
+
+    def fake_urlopen(url, *a, **k):
+        fetched.append(url)
+        raise OSError("not fetched in the test")
+
+    remote_access.urllib.request.urlopen = fake_urlopen
+    # Answer the M-SEARCH ourselves: a LOCATION on another host.
+    def answer(sock):
+        try:
+            data, addr = sock.recvfrom(4096)
+            sock.sendto(b"HTTP/1.1 200 OK\r\nLOCATION: "
+                        b"http://203.0.113.9/desc.xml\r\n\r\n", addr)
+        except OSError:
+            pass
+    try:
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        orig_sendto = socket.socket.sendto
+        def redirect(self, data, addr):
+            if addr == ("239.255.255.250", 1900):
+                addr = ("127.0.0.1", port)
+            return orig_sendto(self, data, addr)
+        socket.socket.sendto = redirect
+        t = th.Thread(target=answer, args=(srv,), daemon=True)
+        t.start()
+        try:
+            remote_access.discover_igd("127.0.0.1", timeout=1.0)
+        except Exception:
+            pass
+        finally:
+            socket.socket.sendto = orig_sendto
+        check("LOCATION on another host not fetched", fetched == [],
+              str(fetched))
+    finally:
+        remote_access.urllib.request.urlopen = orig
+        srv.close()
+
+
 if __name__ == "__main__":
     test_outside_relay_refused()
     test_overlapping_approvals()
+    test_tokens_and_config()
+    test_prompt_limits()
+    test_upnp_filter()
     print(f"\n{passed} passed, {failed} failed")
     sys.exit(1 if failed else 0)

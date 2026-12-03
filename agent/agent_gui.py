@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 
@@ -119,8 +120,14 @@ class AgentGui:
             selectcolor=BG, activebackground=BG, activeforeground=FG,
         ).pack()
 
-        tk.Button(root, text="Quit", command=root.destroy, bg=ACCENT, fg=FG,
-                  relief="flat", padx=24, pady=4).pack(pady=14)
+        buttons = tk.Frame(root, bg=BG)
+        buttons.pack(pady=14)
+        tk.Button(buttons, text="Paired phones", command=self._show_phones,
+                  bg="#3f3f46", fg=FG, relief="flat", padx=14,
+                  pady=4).pack(side="left", padx=6)
+        tk.Button(buttons, text="Quit", command=root.destroy, bg=ACCENT,
+                  fg=FG, relief="flat", padx=24,
+                  pady=4).pack(side="left", padx=6)
 
         self.agent = Agent(self.cfg)
         self.agent.on_status = self._set_status
@@ -136,6 +143,43 @@ class AgentGui:
             self.address.insert(0, text)
             self.address.configure(state="readonly")
         self.root.after(10_000, self._refresh_address)
+
+    def _show_phones(self):
+        """The phones that can control this PC, each with Remove: a lost
+        or sold phone stops working at once, everywhere."""
+        win = tk.Toplevel(self.root)
+        win.title("Rem: paired phones")
+        win.configure(bg=BG, padx=20, pady=16)
+        win.resizable(False, False)
+
+        def fill():
+            for w in win.winfo_children():
+                w.destroy()
+            phones = self.agent.tokens_list()
+            if not phones:
+                tk.Label(win, text="No phone is paired.", bg=BG,
+                         fg=MUTED).pack()
+            for ph in phones:
+                row = tk.Frame(win, bg=BG)
+                row.pack(fill="x", pady=3)
+                seen = time.strftime("%Y-%m-%d", time.localtime(
+                    ph["last_seen"])) if ph.get("last_seen") else "?"
+                tk.Label(row, text=f"{ph['name']}  ({ph['ip'] or '?'}), "
+                         f"last seen {seen}", bg=BG, fg=FG,
+                         anchor="w").pack(side="left", fill="x", expand=True)
+                tk.Button(row, text="Remove", bg="#7f1d1d", fg=FG,
+                          relief="flat", padx=10,
+                          command=lambda i=ph["id"]: remove(i)).pack(
+                              side="right", padx=(12, 0))
+
+        def remove(token_id):
+            loop = self.agent.loop
+            if loop is not None:
+                asyncio.run_coroutine_threadsafe(
+                    self.agent.token_revoke(token_id), loop).result(5)
+            fill()
+
+        fill()
 
     def _set_status(self, text):
         # Called from the agent thread — hop to the UI thread.
