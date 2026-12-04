@@ -2,6 +2,16 @@
 
 Downloads for every version: [releases](https://github.com/loueylahwel/rem/releases).
 
+## Unreleased
+
+- **Send to phone**: right-click files or folders on the PC, **Send to
+  phone (Rem)** (Windows: in **Send to**; Linux: Dolphin and Nautilus),
+  and they land in the phone's Downloads/Rem. A folder goes as a .zip.
+  No phone connected: it waits 10 minutes for one.
+- **Send to PC**: share anything on the phone (a photo, a file, a link)
+  to **Send to PC**, then pick the folder on the PC. A link goes to the
+  PC's clipboard. Nothing on the PC is overwritten.
+
 ## v2.5.0 (2026-12-03)
 
 - **Quick commands**: save your own terminal commands as buttons on the

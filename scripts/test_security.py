@@ -254,11 +254,72 @@ def test_upnp_filter():
         srv.close()
 
 
+def test_send_to_phone():
+    import agent
+    print("send to phone: the right-click request reaches one phone")
+    with tempfile.TemporaryDirectory() as d:
+        old_path, old_notify = agent.CONFIG_PATH, agent.pc_notify
+        agent.CONFIG_PATH = Path(d) / "config.json"
+        notes = []
+        agent.pc_notify = lambda title, text: notes.append(title)
+        try:
+            f = Path(d) / "photo.jpg"
+            f.write_bytes(b"x" * 10)
+            folder = Path(d) / "album"
+            folder.mkdir()
+            (folder / "a.txt").write_text("a")
+            # Agent not running: nothing picks the request up.
+            check("no agent: refused", agent.send_cli([str(f)], wait_s=0.5)
+                  is None and notes[-1] == "Rem isn't running")
+            check("no agent: request withdrawn",
+                  not list(agent.outbox_dir().glob("req-*")))
+            if os.name == "posix":
+                mode = agent.outbox_dir().stat().st_mode & 0o777
+                check("outbox is 0700", mode == 0o700, oct(mode))
+
+            a = agent.Agent.__new__(agent.Agent)
+            a.cfg = {"token_info": {}}
+            a.embedded = None
+            a._outbox, a._last_client = [], None
+            a.known_clients = set()
+            got = []
+
+            async def send_to(cid, obj):
+                got.append((cid, obj))
+            a.send_to = send_to
+
+            async def run():
+                task = asyncio.create_task(a.outbox_watcher())
+                st = await asyncio.to_thread(
+                    agent.send_cli, [str(f), str(folder)], 3.0)
+                check("no phone: waits", st == {"state": "waiting"}, str(st))
+                a.known_clients = {"c1", "c2"}
+                a._last_client = "c2"
+                await asyncio.sleep(1.5)
+                check("delivered once the phone connects",
+                      len(got) == 1 and got[0][0] == "c2", str(got))
+                st = await asyncio.to_thread(agent.send_cli, [str(f)], 3.0)
+                check("phone connected: sent at once",
+                      st and st.get("state") == "sent", str(st))
+                task.cancel()
+            asyncio.run(run())
+            files = got[0][1]["data"]["files"]
+            check("event is files.incoming",
+                  got[0][1]["event"] == "files.incoming")
+            check("file listed with its size",
+                  files[0]["name"] == "photo.jpg" and files[0]["size"] == 10)
+            check("folder sent as a zip", files[1]["name"] == "album.zip"
+                  and Path(files[1]["path"]).exists())
+        finally:
+            agent.CONFIG_PATH, agent.pc_notify = old_path, old_notify
+
+
 if __name__ == "__main__":
     test_outside_relay_refused()
     test_overlapping_approvals()
     test_tokens_and_config()
     test_prompt_limits()
     test_upnp_filter()
+    test_send_to_phone()
     print(f"\n{passed} passed, {failed} failed")
     sys.exit(1 if failed else 0)

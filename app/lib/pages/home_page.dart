@@ -11,6 +11,7 @@ import '../pc_audio.dart';
 import '../pc_widget.dart';
 import '../relay_client.dart';
 import '../quick_commands.dart';
+import '../send_to_pc.dart';
 import '../tunnel.dart';
 import '../util.dart';
 import 'camera_page.dart';
@@ -170,6 +171,35 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _pcAudioNoticeSub = PcAudio.instance.notices.listen((note) {
       if (mounted) showMessage(context, note);
     });
+    _shareSub = ShareInbox.instance.stream.listen((_) => _sendShared());
+    ShareInbox.instance.start();
+  }
+
+  StreamSubscription<SharedPayload>? _shareSub;
+  bool _sendingShared = false;
+
+  /// Something shared to Rem (Share sheet → Send to PC): send it to the
+  /// connected PC, or wait until one is connected.
+  Future<void> _sendShared() async {
+    final payload = ShareInbox.instance.pending;
+    if (payload == null || _sendingShared || !mounted) return;
+    final client = _client;
+    if (client == null || !_socketUp) {
+      showMessage(
+          context,
+          _selected == null && !_connecting
+              ? 'Tap the PC to send it to'
+              : 'Connecting to the PC…');
+      return;
+    }
+    ShareInbox.instance.pending = null;
+    _sendingShared = true;
+    try {
+      await sendSharedToPc(context, client, payload,
+          pcKey: '${_selected?.code}|${_selected?.name}');
+    } finally {
+      _sendingShared = false;
+    }
   }
 
   /// Back from the background: Android freezes a backgrounded app, so a
@@ -198,6 +228,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _connectivitySub?.cancel();
     _volumeKeysChannel.setMethodCallHandler(null);
     _widgetActionsChannel.setMethodCallHandler(null);
+    _shareSub?.cancel();
     _pcAudioNoticeSub?.cancel();
     _cancelSleepTimer(update: false);
     _powerTick?.cancel();
@@ -745,6 +776,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     unawaited(_refreshPowerStatus());
     unawaited(_refreshRemoteInfo());
     _startMediaPoll();
+    unawaited(_sendShared()); // shared before the PC was connected
   }
 
   /// The LAN address to try. Once the PC's certificate is known, the LAN
@@ -889,6 +921,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         _mediaPushes = true;
         _mediaGen++; // newer than any poll in flight
         _applyMediaInfo(event.data);
+      case 'files.incoming':
+        // Send to phone from the PC's right-click menu.
+        final client = _client;
+        if (client != null) receiveFromPc(context, client, event.data);
       case 'clipboard.changed':
         // Never surface PC clipboard popups — clipboard sync stays manual.
         return;

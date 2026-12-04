@@ -84,6 +84,17 @@ Events are pushed without an `id`:
 { "event": "clipboard.changed", "data": { "text": "..." } }
 ```
 
+`files.incoming` is the PC's **Send to phone** (its right-click menu runs
+`agent.py --send FILE...`, which leaves the request in a private
+`outbox` folder next to `config.json` for the running agent). It goes to
+one phone, the one used last; the phone pulls each file with
+`fs.download` and saves it in Downloads/Rem:
+
+```json
+{ "event": "files.incoming",
+  "data": { "id": "…", "files": [ { "name": "photo.jpg", "path": "C:\\Users\\me\\photo.jpg", "size": 123456 } ] } }
+```
+
 ## 4. Commands
 
 | cmd | params | data on success |

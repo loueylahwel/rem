@@ -18,6 +18,7 @@ import os
 import platform
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import string
@@ -3246,6 +3247,8 @@ class Agent:
         self._lanes = {}             # client_id -> (queue, worker task)
         self._clipboard_last = None
         self._clipboard_watch = False
+        self._outbox = []            # requests waiting for a phone
+        self._last_client = None     # the phone that spoke last
         self.on_status = None        # optional callback(str), used by the GUI
         self.loop = None             # set in run()
         self.camera_streamers = {}   # client_id -> CameraStreamer
@@ -5277,6 +5280,103 @@ class Agent:
                 except Exception:
                     pass
 
+    def _phone_name(self, client_id):
+        relay = self.embedded
+        token = relay.client_tokens.get(client_id) if relay else None
+        info = self.cfg.get("token_info", {}).get(token or "", {})
+        return info.get("name") or "your phone"
+
+    def _outbox_target(self):
+        """The phone the files go to: the one used last, else any."""
+        if self._last_client in self.known_clients:
+            return self._last_client
+        return next(iter(self.known_clients), None)
+
+    async def outbox_watcher(self):
+        """Delivers Send to phone requests (see send_cli): each one goes to
+        the phone in use as a files.incoming event, or waits up to
+        OUTBOX_WAIT_S for a phone to connect."""
+        box = await asyncio.to_thread(outbox_dir)
+        zips = box / "zips"
+        last_sweep = 0.0
+        while True:
+            await asyncio.sleep(1.0)
+            try:
+                for req in sorted(box.glob("req-*.json")):
+                    try:
+                        data = json.loads(req.read_text())
+                        req.unlink()
+                    except (OSError, ValueError):
+                        continue
+                    if not isinstance(data.get("files"), list):
+                        continue
+                    data["_at"] = time.monotonic()
+                    sent = await self._outbox_deliver(data)
+                    rid = str(data.get("id", ""))[:64]
+                    if rid.isalnum():
+                        state = {"state": "sent", "phone": sent} if sent \
+                            else {"state": "waiting"}
+                        _write_private(box / f"ack-{rid}.json",
+                                       json.dumps(state))
+                    if not sent:
+                        self._outbox.append(data)
+                if self._outbox:
+                    now = time.monotonic()
+                    keep = []
+                    for data in self._outbox:
+                        if now - data["_at"] > OUTBOX_WAIT_S:
+                            continue
+                        sent = await self._outbox_deliver(data)
+                        if sent:
+                            n = len(data["files"])
+                            what = data["files"][0].get("name") \
+                                if n == 1 else f"{n} files"
+                            pc_notify("Sent to your phone",
+                                      f"{what} -> {sent}")
+                        else:
+                            keep.append(data)
+                    self._outbox = keep
+                if time.monotonic() - last_sweep > 60:
+                    last_sweep = time.monotonic()
+                    await asyncio.to_thread(self._outbox_sweep, box, zips)
+            except Exception as e:
+                print(f"[agent] send to phone: {e}")
+
+    @staticmethod
+    def _outbox_sweep(box, zips):
+        """Old zipped folders and answers nobody read."""
+        now = time.time()
+        for pattern, folder, age in (("*.zip", zips, OUTBOX_ZIP_KEEP_S),
+                                     ("ack-*.json", box, 300)):
+            if not folder.exists():
+                continue
+            for f in folder.glob(pattern):
+                try:
+                    if now - f.stat().st_mtime > age:
+                        f.unlink()
+                except OSError:
+                    pass
+
+    async def _outbox_deliver(self, data):
+        """Tell one phone about the files; its name, or None if no phone
+        is connected."""
+        client = self._outbox_target()
+        if client is None:
+            return None
+        files = [{"name": Path(str(f.get("name", ""))).name,
+                  "path": str(f.get("path", "")),
+                  "size": int(f.get("size") or 0)}
+                 for f in data["files"] if isinstance(f, dict)]
+        try:
+            await self.send_to(client, {"event": "files.incoming",
+                                        "data": {"id": data.get("id"),
+                                                 "files": files}})
+        except Exception:
+            return None
+        name = self._phone_name(client)
+        print(f"[agent] sent {len(files)} file(s) to {name}")
+        return name
+
     async def clipboard_watcher(self):
         while True:
             await asyncio.sleep(1.5)
@@ -5348,6 +5448,7 @@ class Agent:
         asyncio.create_task(self.restore_phone_audio())
         asyncio.create_task(self.restore_pc_audio())
         asyncio.create_task(self.restore_window_lock())
+        asyncio.create_task(self.outbox_watcher())
         # The relay is embedded: the phone connects straight to this
         # process (load_config refuses outside relays). One exe is the
         # whole PC side.
@@ -5395,6 +5496,8 @@ class Agent:
         if client and client not in self.known_clients:
             self.known_clients.add(client)
             self._status("Phone connected")
+        if client:
+            self._last_client = client
         cmd = msg.get("cmd")
         handler = self.HANDLERS.get(cmd) if cmd else None
         if not handler:
@@ -5563,6 +5666,203 @@ def ensure_startup_shortcut():
         pass
 
 
+# ---------------------------------------------------------------- send to phone
+#
+# "Send to phone" in the PC's right-click menu runs `agent.py --send FILE...`
+# (Rem-Service.exe / Rem-Agent.exe --send on Windows): a second, short-lived
+# process. It leaves a request in OUTBOX, a folder only this user can read,
+# and the running agent (Agent.outbox_watcher) tells the phone, which pulls
+# each file with fs.download like the Files page does. No new network
+# surface: the request never leaves this PC.
+
+OUTBOX_WAIT_S = 10 * 60   # a request waits this long for a phone to connect
+OUTBOX_ZIP_KEEP_S = 60 * 60  # zipped folders are deleted after this
+
+
+def outbox_dir():
+    d = CONFIG_PATH.parent / "outbox"
+    d.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
+    return d
+
+
+def pc_notify(title, text):
+    """A small desktop notification, never raising and never waiting."""
+    try:
+        if platform.system() == "Windows":
+            esc = lambda t: (t.replace("&", "&amp;").replace("<", "&lt;")
+                             .replace(">", "&gt;").replace("'", "''"))
+            ps = (
+                "[Windows.UI.Notifications.ToastNotificationManager,"
+                "Windows.UI.Notifications,ContentType=WindowsRuntime]|Out-Null;"
+                "$x=[Windows.UI.Notifications.ToastNotificationManager]::"
+                "GetTemplateContent([Windows.UI.Notifications."
+                "ToastTemplateType]::ToastText02);"
+                "$t=$x.GetElementsByTagName('text');"
+                f"$t.Item(0).AppendChild($x.CreateTextNode('{esc(title)}'))|Out-Null;"
+                f"$t.Item(1).AppendChild($x.CreateTextNode('{esc(text)}'))|Out-Null;"
+                "[Windows.UI.Notifications.ToastNotificationManager]::"
+                "CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}"
+                "\\WindowsPowerShell\\v1.0\\powershell.exe')."
+                "Show([Windows.UI.Notifications.ToastNotification]::new($x))")
+            subprocess.Popen(
+                ["powershell", "-NoProfile", "-Command", ps],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        elif shutil.which("notify-send"):
+            subprocess.Popen(["notify-send", "-a", "Rem", "-i", "phone",
+                              title, text],
+                             stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        else:
+            print(f"{title}: {text}")
+    except Exception:
+        pass
+
+
+def _zip_folder(folder, dest_dir):
+    """A folder goes to the phone as one .zip (the phone saves files only)."""
+    base = dest_dir / f"{uuid.uuid4().hex[:8]}-{folder.name or 'folder'}"
+    return Path(shutil.make_archive(str(base), "zip", root_dir=folder))
+
+
+def _outbox_files(paths, zip_dir):
+    files = []
+    for raw in paths:
+        p = Path(raw).expanduser()
+        try:
+            p = p.resolve()
+            if p.is_dir():
+                z = _zip_folder(p, zip_dir)
+                files.append({"name": f"{p.name or 'folder'}.zip",
+                              "path": str(z), "size": z.stat().st_size})
+            elif p.is_file():
+                files.append({"name": p.name, "path": str(p),
+                              "size": p.stat().st_size})
+        except OSError as e:
+            print(f"[send] skipped {raw}: {e}")
+    return files
+
+
+def send_cli(paths, wait_s=4.0):
+    """`agent.py --send FILE...`: hand the files to the running agent and
+    say on the PC what happened. Returns the agent's state, or None."""
+    paths = [a for a in paths if a and not a.startswith("--")]
+    if not paths:
+        pc_notify("Rem", "Nothing to send")
+        return None
+    box = outbox_dir()
+    zips = box / "zips"
+    zips.mkdir(exist_ok=True)
+    files = _outbox_files(paths, zips)
+    if not files:
+        pc_notify("Rem", "Those can't be sent (only files and folders)")
+        return None
+    rid = uuid.uuid4().hex
+    req = box / f"req-{rid}.json"
+    tmp = box / f".req-{rid}.tmp"
+    _write_private(tmp, json.dumps({"id": rid, "files": files,
+                                    "created": time.time()}))
+    os.replace(tmp, req)  # the agent never sees a half-written request
+    ack = box / f"ack-{rid}.json"
+    end = time.monotonic() + wait_s
+    while time.monotonic() < end and not ack.exists():
+        time.sleep(0.2)
+    what = files[0]["name"] if len(files) == 1 else f"{len(files)} files"
+    if not ack.exists():
+        try:
+            req.unlink()  # not picked up: don't deliver it hours later
+        except OSError:
+            pass
+        pc_notify("Rem isn't running",
+                  f"Start Rem on this PC, then send {what} again.")
+        return None
+    try:
+        state = json.loads(ack.read_text())
+    except (OSError, ValueError):
+        state = {}
+    try:
+        ack.unlink()
+    except OSError:
+        pass
+    if state.get("state") == "sent":
+        pc_notify("Sent to your phone",
+                  f"{what} -> {state.get('phone') or 'your phone'} "
+                  "(Downloads/Rem)")
+    else:
+        pc_notify("No phone connected",
+                  f"Open Rem on your phone in the next "
+                  f"{OUTBOX_WAIT_S // 60} minutes and it gets {what}.")
+    return state
+
+
+SEND_MENU_NAME = "Send to phone (Rem)"
+
+
+def ensure_send_menu():
+    """Put "Send to phone" in the file manager's right-click menu, pointing
+    at this copy of the agent. Windows (exe): the Send to menu. Linux: a
+    Dolphin service menu and a Nautilus script. Rewritten only when it
+    changed (a move of the agent updates it at the next start)."""
+    try:
+        if platform.system() == "Windows":
+            if not getattr(sys, "frozen", False):
+                return
+            sendto = Path(os.environ.get("APPDATA", "")) / (
+                r"Microsoft\Windows\SendTo")
+            link = sendto / "Rem (phone).lnk"
+            stamp = CONFIG_PATH.parent / "sendto.target"
+            target = sys.executable
+            if link.exists() and stamp.exists() \
+                    and stamp.read_text() == target:
+                return
+            ps = ("$s=(New-Object -ComObject WScript.Shell)"
+                  f".CreateShortcut('{link}');"
+                  f"$s.TargetPath='{target}';"
+                  "$s.Arguments='--send';"
+                  f"$s.IconLocation='{target},0';"
+                  "$s.Description='Send to your phone with Rem';"
+                  "$s.Save()")
+            subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                           check=False, capture_output=True,
+                           creationflags=getattr(
+                               subprocess, "CREATE_NO_WINDOW", 0))
+            if link.exists():
+                stamp.parent.mkdir(parents=True, exist_ok=True)
+                stamp.write_text(target)
+            return
+        if platform.system() != "Linux":
+            return
+        share = Path(os.environ.get("XDG_DATA_HOME")
+                     or Path.home() / ".local" / "share")
+        script = share / "nautilus" / "scripts" / SEND_MENU_NAME
+        agent_py = Path(__file__).resolve()
+        body = ("#!/bin/sh\n# Written by the Rem agent: Send to phone.\n"
+                f"exec {shlex.quote(sys.executable)} "
+                f"{shlex.quote(str(agent_py))} --send \"$@\"\n")
+        menu = share / "kio" / "servicemenus" / "rem-send-to-phone.desktop"
+        desktop = (
+            "[Desktop Entry]\nType=Service\n"
+            f"TryExec={script}\nMimeType=all/all;\nX-KDE-Protocols=file\n"
+            "Actions=remSendToPhone\n"
+            "X-KDE-ServiceTypes=KonqPopupMenu/Plugin\n\n"
+            "[Desktop Action remSendToPhone]\n"
+            "Name=Send to phone (Rem)\nIcon=smartphone\n"
+            f'Exec="{script}" %F\n')
+        for path, text in ((script, body), (menu, desktop)):
+            if path.exists() and path.read_text() == text:
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+            os.chmod(path, 0o700)  # Plasma 6 runs only executable menus
+    except Exception as e:
+        print(f"[agent] could not add Send to phone to the menu: {e}")
+
+
 def stop_on_sigterm():
     """systemd stops and restarts the service with SIGTERM, which would end
     the process without Agent.run()'s finally. Take the Ctrl+C path instead,
@@ -5607,10 +5907,14 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] in ("--phones", "--forget"):
         phones_cli(sys.argv[1:])
         return
+    if len(sys.argv) > 1 and sys.argv[1] == "--send":
+        send_cli(sys.argv[2:])
+        return
     if not ensure_single_instance():
         print("[agent] another instance is already running — exiting")
         return
     ensure_startup_shortcut()
+    ensure_send_menu()
     cfg = load_config()
     print("=" * 52)
     print("  Rem agent")

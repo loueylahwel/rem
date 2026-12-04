@@ -131,6 +131,15 @@ class MainActivity : FlutterActivity() {
                 }
             }
         configurePcAudio(flutterEngine)
+        // Files shared to Rem from another app (ShareActivity), for Dart's
+        // Send to PC. "ready" tells a running Dart side to take them.
+        val shareChannel =
+            MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "rem/share")
+        shareChannel.setMethodCallHandler { call, result ->
+            if (call.method == "take") result.success(ShareInbox.take())
+            else result.notImplemented()
+        }
+        ShareInbox.onNew = { runOnUiThread { shareChannel.invokeMethod("ready", null) } }
         widgetActionsChannel =
             MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "pcocket/widget_actions")
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, downloadsChannel)
@@ -316,6 +325,7 @@ class MainActivity : FlutterActivity() {
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         volumeKeysChannel = null
         widgetActionsChannel = null
+        ShareInbox.onNew = null
         super.cleanUpFlutterEngine(flutterEngine)
     }
 

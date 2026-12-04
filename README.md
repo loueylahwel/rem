@@ -100,6 +100,9 @@ From then on the app reconnects by itself, at home and away.
   phone's screen off and away from home; if the phone drops off, the music
   pauses instead of blasting out of the PC's speakers.
 - **Files**: browse the PC, download to the phone, upload to the PC.
+- **Send to phone, Send to PC.** Right-click a file or folder on the PC,
+  **Send to phone (Rem)**, and it lands in the phone's Downloads/Rem. On
+  the phone, **Share** anything to **Send to PC** and pick the folder.
 - **Now Playing**: what the PC is playing, play/pause, skip, seek, volume.
 - **Terminal** and the process list (end a stuck app from your bed).
 - **Webcam**: see what the PC's camera sees.

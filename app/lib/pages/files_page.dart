@@ -1,11 +1,8 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
-import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../file_transfer.dart';
@@ -54,9 +51,23 @@ class FsShortcut {
 }
 
 class FilesPage extends StatefulWidget {
-  const FilesPage({super.key, required this.client});
+  const FilesPage({
+    super.key,
+    required this.client,
+    this.pickFolderFor,
+    this.initialPath,
+  });
 
   final RelayClient client;
+
+  /// Folder picker mode (Send to PC): folders only, and a button with this
+  /// label ("Save 3 files here") that returns the open folder's path.
+  final String? pickFolderFor;
+
+  /// Opened first instead of Home (the folder picked last time).
+  final String? initialPath;
+
+  bool get picking => pickFolderFor != null;
 
   @override
   State<FilesPage> createState() => _FilesPageState();
@@ -68,8 +79,6 @@ class _FilesPageState extends State<FilesPage> {
   List<FsShortcut> _shortcuts = [];
   bool _loading = true;
   String? _error;
-
-  static const _downloadChannel = MethodChannel('pcocket/downloads');
 
   @override
   void initState() {
@@ -97,6 +106,11 @@ class _FilesPageState extends State<FilesPage> {
     } catch (_) {
       // Shortcuts unavailable; fall back to the drive list.
     }
+    final initial = widget.initialPath;
+    if (initial != null && initial.isNotEmpty) {
+      await _load(initial);
+      if (_error == null || !mounted) return;
+    }
     unawaited(_load(startPath));
   }
 
@@ -110,6 +124,7 @@ class _FilesPageState extends State<FilesPage> {
       final data = await widget.client.request('fs.list', {'path': path});
       final entries = (data['entries'] as List? ?? [])
           .map((e) => FsEntry.fromJson((e as Map).cast<String, dynamic>()))
+          .where((e) => !widget.picking || e.isDirLike)
           .toList();
       if (!mounted) return;
       setState(() {
@@ -234,29 +249,8 @@ class _FilesPageState extends State<FilesPage> {
     }
   }
 
-  /// Moves a finished download into the phone's public Download folder
-  /// (`Download/PCocket/`) via the native MediaStore bridge in
-  /// MainActivity. Falls back to the app documents directory if the bridge
-  /// is unavailable or fails.
-  Future<String> _saveToDownloads(File tempFile, String name) async {
-    try {
-      final ok = await _downloadChannel.invokeMethod<bool>(
-        'saveToDownloads',
-        {'name': name, 'path': tempFile.path},
-      );
-      if (ok != true) throw Exception('native save returned $ok');
-      return 'Saved to Downloads';
-    } catch (_) {
-      final docs = await getApplicationDocumentsDirectory();
-      final dir =
-          Directory('${docs.path}${Platform.pathSeparator}downloads');
-      await dir.create(recursive: true);
-      final dest = File('${dir.path}${Platform.pathSeparator}$name');
-      if (await dest.exists()) await dest.delete();
-      await tempFile.copy(dest.path);
-      return 'Saved to ${dest.path}';
-    }
-  }
+  Future<String> _saveToDownloads(File tempFile, String name) async =>
+      'Saved to ${await saveToDownloads(tempFile, name)}';
 
   Future<void> _upload() async {
     if (_path.isEmpty) {
@@ -293,21 +287,10 @@ class _FilesPageState extends State<FilesPage> {
     ));
     Object? failure;
     try {
-      final bytes = await File(srcPath).readAsBytes();
-      final target = _join(_path, picked.name);
-      var offset = 0;
-      do {
-        final end = math.min(offset + kFsChunkSize, bytes.length);
-        await widget.client.request('fs.upload', {
-          'path': target,
-          'data': base64Encode(bytes.sublist(offset, end)),
-          'offset': offset,
-          'append': offset > 0,
-        });
-        offset = end;
-        progress.value =
-            bytes.isEmpty ? 1 : (offset / bytes.length).clamp(0.0, 1.0);
-      } while (offset < bytes.length);
+      await uploadFile(widget.client, File(srcPath),
+          _join(_path, picked.name), onProgress: (sent, total) {
+        progress.value = total == 0 ? 1 : (sent / total).clamp(0.0, 1.0);
+      });
     } catch (e) {
       failure = e;
     }
@@ -456,13 +439,14 @@ class _FilesPageState extends State<FilesPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Files'),
+        title: Text(widget.picking ? 'Where on the PC?' : 'Files'),
         actions: [
-          IconButton(
-            tooltip: 'Upload here',
-            icon: const Icon(Icons.upload_file),
-            onPressed: _upload,
-          ),
+          if (!widget.picking)
+            IconButton(
+              tooltip: 'Upload here',
+              icon: const Icon(Icons.upload_file),
+              onPressed: _upload,
+            ),
           IconButton(
             tooltip: 'New folder',
             icon: const Icon(Icons.create_new_folder_outlined),
@@ -476,6 +460,25 @@ class _FilesPageState extends State<FilesPage> {
           _buildBreadcrumb(),
           const Divider(height: 1),
           Expanded(child: _buildBody()),
+          if (widget.picking)
+            SafeArea(
+              top: false,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                child: SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    icon: const Icon(Icons.save_alt),
+                    label: Text(_path.isEmpty
+                        ? 'Open a folder first'
+                        : widget.pickFolderFor!),
+                    onPressed: _path.isEmpty || _loading
+                        ? null
+                        : () => Navigator.pop(context, _path),
+                  ),
+                ),
+              ),
+            ),
         ],
       ),
     );
@@ -574,7 +577,20 @@ class _FilesPageState extends State<FilesPage> {
                 Center(child: Text('Empty folder')),
               ],
             )
-          : ListView.builder(
+          : widget.picking
+              ? ListView.builder(
+                  physics: const AlwaysScrollableScrollPhysics(),
+                  itemCount: _entries.length,
+                  itemBuilder: (context, i) {
+                    final e = _entries[i];
+                    return ListTile(
+                      leading: Icon(_iconFor(e)),
+                      title: Text(e.name, overflow: TextOverflow.ellipsis),
+                      onTap: () => unawaited(_load(e.path)),
+                    );
+                  },
+                )
+              : ListView.builder(
               physics: const AlwaysScrollableScrollPhysics(),
               itemCount: _entries.length,
               itemBuilder: (context, i) {

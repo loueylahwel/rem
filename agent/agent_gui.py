@@ -26,7 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from urllib.parse import urlparse  # noqa: E402
 
-from agent import Agent, ensure_single_instance, lan_ip, load_config  # noqa: E402
+from agent import (Agent, ensure_send_menu, ensure_single_instance,  # noqa: E402
+                   lan_ip, load_config, send_cli)
 
 BG = "#17141f"
 FG = "#f3f4f6"
@@ -196,12 +197,18 @@ class AgentGui:
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--send":
+        # Send to phone from the right-click menu: hand the files to the
+        # running agent and exit.
+        send_cli(sys.argv[2:])
+        return
     if not ensure_single_instance():
         # Another agent (service or GUI) is already running — nothing to do.
         return
     # The GUI agent means the user is sitting at this PC already — approval
     # prompts are unnecessary here (and a second Tk interpreter would
     # conflict with this window).
+    ensure_send_menu()
     cfg = load_config()
     cfg["require_approval"] = False
     root = tk.Tk()

@@ -1,6 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
+
+import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
 
 import 'relay_client.dart';
 
@@ -67,4 +71,57 @@ Future<Uint8List> downloadToMemory(
     onProgress?.call(received, total);
   });
   return builder.takeBytes();
+}
+
+/// Sends a phone file to [target] on the PC with `fs.upload`, one chunk at a
+/// time (never the whole file in memory). [onProgress] gets (sent, total).
+Future<void> uploadFile(
+  RelayClient client,
+  File src,
+  String target, {
+  void Function(int sent, int total)? onProgress,
+}) async {
+  final total = await src.length();
+  final raf = await src.open();
+  try {
+    var offset = 0;
+    do {
+      final chunk = await raf.read(kFsChunkSize);
+      await client.request('fs.upload', {
+        'path': target,
+        'data': base64Encode(chunk),
+        'offset': offset,
+        'append': offset > 0,
+      });
+      offset += chunk.length;
+      onProgress?.call(offset, total);
+      if (chunk.isEmpty) break;
+    } while (offset < total);
+  } finally {
+    await raf.close();
+  }
+}
+
+const _downloadChannel = MethodChannel('pcocket/downloads');
+
+/// Moves a finished download into the phone's public Download/Rem folder
+/// via the MediaStore bridge in MainActivity, else the app's documents
+/// folder. Returns where it went, for the message.
+Future<String> saveToDownloads(File tempFile, String name) async {
+  try {
+    final ok = await _downloadChannel.invokeMethod<bool>(
+      'saveToDownloads',
+      {'name': name, 'path': tempFile.path},
+    );
+    if (ok != true) throw Exception('native save returned $ok');
+    return 'Downloads/Rem';
+  } catch (_) {
+    final docs = await getApplicationDocumentsDirectory();
+    final dir = Directory('${docs.path}${Platform.pathSeparator}downloads');
+    await dir.create(recursive: true);
+    final dest = File('${dir.path}${Platform.pathSeparator}$name');
+    if (await dest.exists()) await dest.delete();
+    await tempFile.copy(dest.path);
+    return dest.path;
+  }
 }
